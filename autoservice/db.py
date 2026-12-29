@@ -4,9 +4,16 @@ import secrets
 from contextlib import contextmanager
 from datetime import datetime, date, time, timedelta
 
-STATUS = {"pending":"Ожидает","accepted":"В работе","booked":"Записан","completed":"Завершён","rejected":"Отклонён","cancelled":"Отменён"}
-ACTIVE = ("booked","accepted")
-TRANSITIONS = {"pending":{"accepted","rejected","cancelled"}, "booked":{"accepted","completed","cancelled","rejected"}, "accepted":{"completed","cancelled","rejected"}}
+STATUS = {"pending":"Новая заявка","accepted":"Одобрена","booked":"Запись согласована","in_work":"В работе","waiting_parts":"Ожидает запчасти","ready":"Готова","completed":"Завершена","rejected":"Отказано","cancelled":"Отменена"}
+ACTIVE = ("booked","accepted","in_work","waiting_parts","ready")
+TRANSITIONS = {
+    "pending":{"accepted","cancelled"},
+    "booked":{"accepted","cancelled"},
+    "accepted":{"in_work","waiting_parts","ready","completed","cancelled"},
+    "in_work":{"waiting_parts","ready","completed","cancelled"},
+    "waiting_parts":{"in_work","ready","completed","cancelled"},
+    "ready":{"in_work","completed","cancelled"},
+}
 
 class UserError(Exception):
     pass
@@ -73,18 +80,14 @@ class Database:
             CREATE TABLE IF NOT EXISTS reminders(request_id INTEGER PRIMARY KEY, created TEXT NOT NULL);
             """)
         with self.tx(True) as c:
-            for r in c.execute("SELECT mechanic,bay FROM requests WHERE status IN ('booked','accepted') AND start>=?",(self.now(),)):
+            for r in c.execute("SELECT mechanic,bay FROM requests WHERE status IN ('booked','accepted','in_work','waiting_parts','ready') AND start>=?",(self.now(),)):
                 if r["mechanic"] not in self.s.business["mechanics"] or r["bay"] not in self.s.business["bays"]:
                     raise RuntimeError("Нельзя удалять или переименовывать занятых мастеров/посты до завершения будущих записей.")
-            # Settings is the source of truth for the catalog. Requests keep immutable snapshots.
-            c.execute("UPDATE services SET active=0")
-            for x in self.s.business["services"]:
-                c.execute("""INSERT INTO services(name,price,minutes,active) VALUES(?,?,?,1)
-                ON CONFLICT(name) DO UPDATE SET price=CASE WHEN ? THEN services.price ELSE excluded.price END,minutes=excluded.minutes,active=1""",(x["name"],x["price"],x["minutes"],bool(self.s.business.get("editable_demo_prices"))))
+            if not c.execute("SELECT 1 FROM services LIMIT 1").fetchone():
+                for x in self.s.business["services"]:
+                    c.execute("INSERT INTO services(name,price,minutes,active) VALUES(?,?,?,1)",(x["name"],x["price"],x["minutes"]))
 
     def update_demo_price(self, sid, price):
-        if not self.s.business.get("editable_demo_prices"):
-            raise UserError("Редактирование доступно только в специальной демоверсии.")
         if type(price) is not int or not 1 <= price <= 10000000:
             raise UserError("Введите стоимость от 1 до 10 000 000 ₽.")
         with self.tx(True) as c:
@@ -92,6 +95,28 @@ class Database:
             if service["price"] == 0:
                 raise UserError("Для услуги без известной цены стоимость уточняет менеджер.")
             c.execute("UPDATE services SET price=? WHERE id=?",(price,sid))
+
+    def save_service(self, name, price, minutes, sid=None):
+        name=compact(name,100)
+        if type(price) is not int or not 0 <= price <= 10000000: raise UserError("Цена должна быть от 0 до 10 000 000 ₽.")
+        if type(minutes) is not int or not 30 <= minutes <= 480 or minutes % 30: raise UserError("Длительность должна быть от 30 до 480 минут с шагом 30.")
+        with self.tx(True) as c:
+            duplicate=c.execute("SELECT id FROM services WHERE name=? AND active=1 AND (? IS NULL OR id<>?)",(name,sid,sid)).fetchone()
+            if duplicate: raise UserError("Услуга с таким названием уже есть.")
+            if sid is None:
+                c.execute("INSERT INTO services(name,price,minutes,active) VALUES(?,?,?,1)",(name,price,minutes))
+            else:
+                c.execute("UPDATE services SET name=?,price=?,minutes=?,active=1 WHERE id=?",(name,price,minutes,sid))
+
+    def request(self, rid):
+        with self.tx() as c:
+            row=c.execute("SELECT * FROM requests WHERE id=?",(rid,)).fetchone()
+            return dict(row) if row else None
+
+    def forward_question(self, uid, question):
+        with self.tx(True) as c:
+            for admin in self.s.admin_ids:
+                self.enqueue(c,"admin",admin,f"Вопрос клиента из Telegram (ID {uid.removeprefix('tg:')})\n\n{question}")
 
     def now(self): return self.s.now().isoformat(timespec="seconds")
     def today(self): return self.s.now().date().isoformat()
@@ -158,7 +183,7 @@ class Database:
         return tuple(datetime.combine(d,time.fromisoformat(h)) for h in hours)
 
     def allocate(self,c,start,end):
-        rows=c.execute("SELECT mechanic,bay FROM requests WHERE status IN ('booked','accepted') AND start < ? AND end > ?",(end.isoformat(timespec="minutes"),start.isoformat(timespec="minutes"))).fetchall()
+        rows=c.execute("SELECT mechanic,bay FROM requests WHERE status IN ('booked','accepted','in_work','waiting_parts','ready') AND start < ? AND end > ?",(end.isoformat(timespec="minutes"),start.isoformat(timespec="minutes"))).fetchall()
         used_m={r["mechanic"] for r in rows}; used_b={r["bay"] for r in rows}
         m=next((x for x in self.s.business["mechanics"] if x not in used_m),None)
         b=next((x for x in self.s.business["bays"] if x not in used_b),None)
@@ -227,7 +252,7 @@ class Database:
         q+=" ORDER BY id DESC LIMIT ?"; params.append(limit)
         with self.tx() as c: return [dict(r) for r in c.execute(q,params)]
 
-    def change(self,rid,target,uid=None):
+    def change(self,rid,target,uid=None,reason=None):
         with self.tx(True) as c:
             r=c.execute("SELECT * FROM requests WHERE id=?",(rid,)).fetchone()
             if not r or (uid is not None and r["uid"]!=uid): raise UserError("Заявка не найдена.")
@@ -238,9 +263,13 @@ class Database:
             if target in ("rejected","cancelled","completed"):
                 c.execute("UPDATE outbox SET delivered=1,text='' WHERE request_id=? AND destination='customer' AND delivered=0 AND text LIKE 'Напоминание:%'",(rid,))
             if uid is None and r["uid"].startswith("tg:"):
-                self.enqueue(c,"customer",r["uid"][3:],f"Заявка №{rid}: {STATUS[target]}."+(" Администратор свяжется для согласования времени." if target=="accepted" and not r["start"] else ""))
+                if target=="cancelled" and reason:
+                    self.enqueue(c,"customer",r["uid"][3:],f"Заявка №{rid} отменена менеджером. Причина: {compact(reason,500)}")
+                elif target=="accepted":
+                    self.enqueue(c,"customer",r["uid"][3:],f"Заявка №{rid} одобрена. Менеджер свяжется с вами для уточнения деталей.")
             elif uid is not None:
-                for admin in self.s.admin_ids: self.enqueue(c,"admin",admin,f"Клиент отменил запись №{rid}.",rid)
+                for admin in self.s.admin_ids:
+                    self.enqueue(c,"admin",admin,f"Клиент отменил запись №{rid}\n{r['name']} · {r['phone']}\n{r['car']}\n{r['service_name']} · {r['preferred']}\nПричина/работы: {r['issue']}",rid)
 
     def schedule_request(self,rid,slot):
         """Operator books a lead only after agreeing the time with its customer."""
@@ -261,7 +290,7 @@ class Database:
     def queue_reminders(self):
         now=self.s.now(); upper=now+timedelta(hours=2)
         with self.tx(True) as c:
-            rows=c.execute("SELECT * FROM requests WHERE status IN ('booked','accepted') AND start>? AND start<=? AND uid LIKE 'tg:%' AND id NOT IN (SELECT request_id FROM reminders)",
+            rows=c.execute("SELECT * FROM requests WHERE status IN ('booked','accepted','in_work','waiting_parts','ready') AND start>? AND start<=? AND uid LIKE 'tg:%' AND id NOT IN (SELECT request_id FROM reminders)",
                 (now.isoformat(timespec="seconds"),upper.isoformat(timespec="seconds"))).fetchall()
             for r in rows:
                 c.execute("INSERT INTO reminders VALUES(?,?)",(r["id"],self.now()))
@@ -289,7 +318,7 @@ class Database:
     def due(self):
         with self.tx(True) as c:
             c.execute("""UPDATE outbox SET delivered=1,text='' WHERE delivered=0 AND destination='customer' AND text LIKE 'Напоминание:%'
-            AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.id=outbox.request_id AND r.status IN ('booked','accepted') AND r.start>?)""",(self.now(),))
+            AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.id=outbox.request_id AND r.status IN ('booked','accepted','in_work','waiting_parts','ready') AND r.start>?)""",(self.now(),))
             return [dict(r) for r in c.execute("SELECT * FROM outbox WHERE delivered=0 AND next_try<=? ORDER BY id LIMIT 20",(self.now(),))]
 
     def delivery(self,rid,success):

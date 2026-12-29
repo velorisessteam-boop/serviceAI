@@ -55,13 +55,13 @@ class CoreTests(unittest.TestCase):
             except UserError:return None
         with ThreadPoolExecutor(max_workers=5) as pool:
             successes=[r for r in pool.map(create,zip(users,tokens)) if r]
-        self.assertEqual(len(successes),2)
-        self.assertEqual(len({r["mechanic"] for r in successes}),2)
+        self.assertEqual(len(successes),3)
+        self.assertEqual(len({r["mechanic"] for r in successes}),3)
         self.assertNotIn(self.slot,self.db.slots(self.svc["id"],self.day))
         self.db.change(successes[0]["id"],"cancelled")
         self.assertIn(self.slot,self.db.slots(self.svc["id"],self.day))
     def test_overlapping_duration(self):
-        for u in ("demo:a","demo:b"):self.db.create(u,self.draft(u,self.slot))
+        for u in ("demo:a","demo:b","demo:c"):self.db.create(u,self.draft(u,self.slot))
         second=(__import__("datetime").datetime.fromisoformat(self.slot)+timedelta(minutes=30)).isoformat(timespec="minutes")
         self.assertNotIn(second,self.db.slots(self.svc["id"],self.day))
     def test_access_scope_and_status(self):

@@ -2,6 +2,11 @@
 setlocal
 cd /d "%~dp0"
 where py >nul 2>nul
-if errorlevel 1 (set "PY=python") else (set "PY=py -3")
-%PY% app.py
+if not errorlevel 1 (
+  py -3 app.py
+  if not errorlevel 1 goto done
+  echo Python Launcher could not start Python. Trying python from PATH.
+)
+python app.py
+:done
 pause

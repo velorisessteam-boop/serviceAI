@@ -9,7 +9,7 @@ class Reply:
     text:str
     buttons:list=field(default_factory=list)  # list of (label, action)
 
-MENU=[("🔧 Услуги и цены","catalog"),("📅 Записаться","book"),("📋 Мои заявки","mine"),("💬 Задать вопрос","ask"),("ℹ️ О сервисе","about"),("🔒 Данные и память","privacy")]
+MENU=[("🔧 Услуги и цены","catalog"),("📅 Записаться","book"),("📋 Мои заявки","mine"),("💬 Задать вопрос","ask"),("ℹ️ О сервисе","about"),("🗑 Удалить мои данные","privacy")]
 
 class Flow:
     def __init__(self,db,agent):
@@ -64,11 +64,11 @@ class Flow:
             self.db.clear_session(uid); return self.catalog(a=="book")
         if a=="about":
             b=self.s.business
-            return Reply(f"{b['name']}\n{b['address']}\nТелефон: {b['phone']}\n"+b["knowledge"],MENU)
+            return Reply(f"{b['name']}\n{b['address']}\nТелефон для связи: {b['phone']}\n"+b["knowledge"],MENU)
         if a=="privacy":
-            return Reply(self.s.privacy_notice+"\n/forget удаляет память диалога и текущий черновик, отключает согласие на ИИ; оформленные заявки остаются у сервиса.",[("Очистить память","forget"),("Меню","menu")])
+            return Reply("Здесь можно удалить сохранённые данные диалога. Оформленные заявки останутся у автосервиса, чтобы менеджер мог их обработать.",[("Удалить данные диалога","forget"),("Назад","menu")])
         if a=="forget":
-            self.db.forget(uid); return Reply("Память диалога и черновик удалены. Оформленные заявки не удалены.",MENU)
+            self.db.forget(uid); return Reply("Данные диалога и незавершённая запись удалены. Оформленные заявки остаются у автосервиса.",MENU)
         if a=="ask":
             self.db.clear_session(uid)
             if self.s.ai_enabled and not self.db.preferences(uid)["ai_consent"]:
@@ -81,7 +81,8 @@ class Flow:
         if a=="mine":
             self.db.clear_session(uid)
             rows=self.db.requests(uid=uid,limit=10)
-            return Reply("Ваши заявки:\n"+("\n".join(f"№{r['id']} · {r['service_name']} · {r['preferred']} · {STATUS[r['status']]}" for r in rows) or "Заявок пока нет."),
+            client_status={"pending":"Ждёт ответа сервиса","accepted":"Одобрена","booked":"Запись подтверждена","in_work":"Автомобиль в сервисе","waiting_parts":"Автомобиль в сервисе","ready":"Можно забирать","completed":"Завершена","rejected":"Отказано","cancelled":"Отменена"}
+            return Reply("Ваши заявки:\n"+("\n".join(f"№{r['id']} · {r['service_name']} · {r['preferred']} · {client_status.get(r['status'], 'В обработке')}" for r in rows) or "Заявок пока нет."),
                          [(f"Отменить №{r['id']}",f"cancelreq:{r['id']}") for r in rows if "cancelled" in TRANSITIONS.get(r["status"],set())]+[("Меню","menu")])
         if a.startswith("cancelreq:"):
             rid=int(a.split(":")[1]); return Reply(f"Отменить заявку №{rid}?",[("Да, отменить",f"cancelok:{rid}"),("Назад","mine")])
@@ -143,6 +144,9 @@ class Flow:
                 if len(self.last_ai)>10000: self.last_ai.clear()
                 self.last_ai[uid]=time.monotonic()
             result=self.agent.answer(uid,text)
+            if result.handoff:
+                self.db.forward_question(uid,text)
+                return Reply("Не нашёл подтверждённого ответа в информации автосервиса. Передал вопрос менеджеру, он ответит в этом чате.",MENU)
             buttons=[]
             for sid,day in result.offers:
                 svc=self.db.service(sid)

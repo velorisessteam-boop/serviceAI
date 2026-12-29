@@ -4,7 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+if getattr(__import__("sys"), "frozen", False):
+    ROOT = Path(os.getenv("APPDATA", Path.home())) / "SlimService"
+    ROOT.mkdir(parents=True, exist_ok=True)
+else:
+    ROOT = Path(__file__).resolve().parents[1]
 
 def load_env():
     p = ROOT / ".env"

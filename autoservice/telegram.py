@@ -25,13 +25,27 @@ class Bot:
         # No parse_mode: user input and AI output are not interpreted as markup.
         keyboard={"inline_keyboard":[[{"text":label[:60],"callback_data":action}] for label,action in buttons]} if buttons else None
         chunks=[text[i:i+3800] for i in range(0,len(text),3800)] or ["Готово."]
+        result=None
         for i,chunk in enumerate(chunks):
             data={"chat_id":chat,"text":chunk}
             if keyboard and i==len(chunks)-1: data["reply_markup"]=keyboard
-            self.call("sendMessage",**data)
+            result=self.call("sendMessage",**data)
+        return result.get("message_id") if isinstance(result,dict) else None
+
+    def edit(self,chat,message_id,text,buttons=()):
+        keyboard={"inline_keyboard":[[{"text":label[:60],"callback_data":action}] for label,action in buttons]} if buttons else None
+        return self.call("editMessageText",chat_id=chat,message_id=message_id,text=text[:3900],reply_markup=keyboard)
+
+    def delete(self,chat,message_id):
+        return self.call("deleteMessage",chat_id=chat,message_id=message_id)
 
 def request_buttons(r):
-    return [(f"{STATUS[target]}",f"admin:{r['id']}:{target}") for target in ("accepted","completed","rejected","cancelled") if target in TRANSITIONS.get(r["status"],set())]
+    labels={"accepted":"Принять","in_work":"В работе","waiting_parts":"Ожидает запчасти","ready":"Готова","completed":"Завершить"}
+    transitions=TRANSITIONS.get(r["status"],set())
+    buttons=[("Изменить статус",f"statuslist:{r['id']}")] if transitions.intersection(labels) else []
+    if "cancelled" in TRANSITIONS.get(r["status"],set()): buttons.append(("Отменить",f"admincancel:{r['id']}"))
+    if r["status"] not in ("cancelled","completed","rejected"): buttons.append(("Ответить по заявке",f"admincomment:{r['id']}"))
+    return buttons
 
 def request_text(r):
     return (f"№{r['id']} · {STATUS[r['status']]}\n{r['service_name']} · {r['price']} ₽ (предв.)\n"
@@ -52,6 +66,9 @@ class TelegramApp:
         self.customer=customer or Bot(self.s.customer_token)
         self.admin=admin or Bot(self.s.admin_token)
         self.stop=threading.Event()
+        self.customer_messages={}
+        self.pending_comments={}
+        self.pending_cancellations={}
 
     def customer_update(self,update):
         x=extract(update)
@@ -60,8 +77,18 @@ class TelegramApp:
         if cb:
             self.customer.call("answerCallbackQuery",callback_query_id=cb)
             reply=self.flow.action(f"tg:{chat}",text or "")
-        else: reply=self.flow.message(f"tg:{chat}",text)
-        self.customer.send(chat,reply.text,reply.buttons)
+        else:
+            message_id=update.get("message",{}).get("message_id")
+            reply=self.flow.message(f"tg:{chat}",text)
+            if message_id:
+                try: self.customer.delete(chat,message_id)
+                except Exception: pass
+        message_id=(update.get("callback_query",{}).get("message",{}).get("message_id") if cb else self.customer_messages.get(chat))
+        if message_id:
+            try: self.customer.edit(chat,message_id,reply.text,reply.buttons)
+            except Exception: message_id=None
+        if not message_id: message_id=self.customer.send(chat,reply.text,reply.buttons)
+        if message_id: self.customer_messages[chat]=message_id
 
     def admin_update(self,update):
         x=extract(update)
@@ -74,12 +101,43 @@ class TelegramApp:
         if cb:
             self.admin.call("answerCallbackQuery",callback_query_id=cb)
             try:
-                prefix,rid,target=(text or "").split(":")
-                if prefix!="admin": raise ValueError
-                self.db.change(int(rid),target)
-                self.admin.send(chat,f"Статус №{rid}: {STATUS[target]}")
-            except (ValueError,KeyError,UserError) as e:
+                prefix,rid,*rest=(text or "").split(":")
+                if prefix=="admincomment":
+                    self.pending_comments[chat]=int(rid)
+                    self.admin.send(chat,f"Напиши ответ клиенту по заявке №{rid}. Сообщение уйдёт в клиентский чат.")
+                elif prefix=="admincancel":
+                    self.pending_cancellations[chat]=(int(rid),update["callback_query"]["message"]["message_id"])
+                    self.admin.send(chat,f"Укажи причину отмены заявки №{rid}. Клиент получит её в своём чате.")
+                elif prefix=="statuslist":
+                    request=self.db.request(int(rid))
+                    labels={"accepted":"Одобрена","in_work":"В работе","waiting_parts":"Ожидает запчасти","ready":"Готова","completed":"Завершена"}
+                    buttons=[(labels[target],f"adminstatus:{rid}:{target}") for target in ("accepted","in_work","waiting_parts","ready","completed") if target in TRANSITIONS.get(request["status"],set())]
+                    self.admin.edit(chat,update["callback_query"]["message"]["message_id"],f"Выберите статус заявки №{rid}:",buttons)
+                elif prefix in ("admin","adminstatus") and rest:
+                    target=rest[0]; self.db.change(int(rid),target)
+                    updated=self.db.request(int(rid))
+                    self.admin.edit(chat,update["callback_query"]["message"]["message_id"],request_text(updated),request_buttons(updated))
+            except Exception as e:
                 self.admin.send(chat,str(e) if isinstance(e,UserError) else "Действие недоступно.")
+            return
+        if chat in self.pending_cancellations:
+            rid,message_id=self.pending_cancellations.pop(chat)
+            try:
+                self.db.change(rid,"cancelled",reason=(text or "").strip())
+                updated=self.db.request(rid)
+                self.admin.edit(chat,message_id,request_text(updated),request_buttons(updated))
+                self.admin.send(chat,f"Заявка №{rid} отменена. Причину отправил клиенту.")
+            except UserError as e:
+                self.admin.send(chat,str(e))
+            return
+        if chat in self.pending_comments:
+            rid=self.pending_comments.pop(chat)
+            request=self.db.request(rid)
+            if request and request["uid"].startswith("tg:"):
+                self.customer.send(int(request["uid"][3:]),f"Ответ менеджера по заявке №{rid}:\n\n{(text or '').strip()[:3000]}")
+                self.admin.send(chat,f"Ответ отправлен клиенту по заявке №{rid}.")
+            else:
+                self.admin.send(chat,"Не удалось найти чат клиента для этой заявки.")
             return
         command=(text or "").split(" ")[0]
         if command in ("/pending","/today","/schedule"):
@@ -121,7 +179,8 @@ class TelegramApp:
                     list(pool.map(group,groups.values()))
                     if updates: offset=max(u["update_id"] for u in updates)+1
                 except Exception as e:
-                    log.warning("Polling: %s, повтор через 5 секунд",type(e).__name__); self.stop.wait(5)
+                    code=getattr(e,"code",None)
+                    log.warning("Polling: %s%s, повтор через 5 секунд",type(e).__name__,f" HTTP {code}" if code else ""); self.stop.wait(5)
 
     def worker(self):
         while not self.stop.is_set():
